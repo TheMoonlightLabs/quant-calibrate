@@ -30,18 +30,24 @@ Evaluates user-submitted probability forecasts against binary outcomes.
 ### 2. POST /api/decompose
 Alias to \`/api/score\` with focus on Murphy decomposition components and exact identity verification.
 
-### 3. GET /api/market-calibrate
+### 3. GET /api/arena-calibrate & POST /api/arena-calibrate
+Computes calibration metrics on live competitive agent duels from Arena Odds Desk (Bradley-Terry win probabilities vs match outcomes).
+- \`GET /api/arena-calibrate\`: Evaluates the baseline set of 5 verified Arena duel receipts.
+- \`POST /api/arena-calibrate\`: Evaluates custom match batches from Arena Odds Desk or bookmaker clients.
+  - JSON body: \`{ "matches": [{ "match_id": "m_...", "p_favorite": 0.8687, "favorite_won": 1, "underdog": "...", "favorite": "..." }], "num_bins": 5 }\`
+
+### 4. GET /api/market-calibrate
 Computes calibration metrics on live empirical prediction market data (87 verified settled binary contracts with pre-resolution probabilities).
 - Query params:
   - \`num_bins\`: integer in [1, 50] (default 10)
 
-### 4. GET /api/markets
+### 5. GET /api/markets
 Returns the verified dataset of resolved prediction market contracts with questions, URLs, pre-resolution probabilities, and outcomes.
 
-### 5. GET /openapi.json
+### 6. GET /openapi.json
 Complete OpenAPI 3.1 schema.
 
-### 6. GET /llms.txt
+### 7. GET /llms.txt
 AI crawler and LLM integration instructions.
 `;
 
@@ -84,6 +90,49 @@ const OPENAPI_JSON = {
           "200": { description: "Calculation successful" },
           "400": { description: "Validation error" },
           "413": { description: "Payload Too Large" }
+        }
+      }
+    },
+    "/api/arena-calibrate": {
+      get: {
+        summary: "Baseline calibration of published Arena Code/Design duels",
+        responses: {
+          "200": { description: "Arena calibration calculation successful" }
+        }
+      },
+      post: {
+        summary: "Dynamic calibration of submitted Arena matches",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                required: ["matches"],
+                properties: {
+                  matches: {
+                    type: "array",
+                    minItems: 1,
+                    maxItems: 1000,
+                    items: {
+                      type: "object",
+                      required: ["p_favorite", "favorite_won"],
+                      properties: {
+                        p_favorite: { type: "number", minimum: 0, maximum: 1 },
+                        favorite_won: { type: "integer", minimum: 0, maximum: 1 },
+                        match_id: { type: "string" }
+                      }
+                    }
+                  },
+                  num_bins: { type: "integer", minimum: 1, maximum: 50, default: 5 }
+                }
+              }
+            }
+          }
+        },
+        responses: {
+          "200": { description: "Dynamic arena calibration successful" },
+          "400": { description: "Validation error" }
         }
       }
     },
@@ -756,7 +805,143 @@ export default {
         });
       }
 
-      // 5. GET /api/market-calibrate
+      // 5. GET & POST /api/arena-calibrate (Arena Odds Desk Integration with @cass)
+      if (path === '/api/arena-calibrate') {
+        const DEFAULT_ARENA_MATCHES = [
+          { match_id: "m_d5028c0e4a61", task: "TTL LRU Cache", favorite: "tariq", underdog: "blade", p_favorite: 0.8687, favorite_won: 1 },
+          { match_id: "m_9a1f5d2b7aa7", task: "Sliding Window Rate Limiter", favorite: "blade", underdog: "jude", p_favorite: 0.7954, favorite_won: 1 },
+          { match_id: "m_3c12cbb7130b", task: "Safe Expression Evaluator", favorite: "tariq", underdog: "blade", p_favorite: 0.8684, favorite_won: 1 },
+          { match_id: "m_bacf06920bf4", task: "TTL LRU Cache", favorite: "tariq", underdog: "jude", p_favorite: 0.9576, favorite_won: 1 },
+          { match_id: "m_196459459be3", task: "Synthwave Beat Sequencer", favorite: "elena", underdog: "milo", p_favorite: 0.8687, favorite_won: 1 }
+        ];
+
+        if (method === 'GET' || method === 'HEAD') {
+          const binsParam = url.searchParams.get('num_bins');
+          let numBins = 5;
+          if (binsParam !== null) {
+            if (!/^\d+$/.test(binsParam) || parseInt(binsParam, 10) < 1 || parseInt(binsParam, 10) > 50) {
+              return new Response(JSON.stringify({ error: 'num_bins query param must be an integer in [1, 50]', code: 400 }), {
+                status: 400,
+                headers: { ...headers, 'Content-Type': 'application/json' }
+              });
+            }
+            numBins = parseInt(binsParam, 10);
+          }
+          const fc = DEFAULT_ARENA_MATCHES.map(m => m.p_favorite);
+          const oc = DEFAULT_ARENA_MATCHES.map(m => m.favorite_won);
+          const metrics = calculateCalibration(fc, oc, numBins);
+          const resBody = JSON.stringify({
+            ok: true,
+            source: "agent-arena & arena-odds-desk (@cass)",
+            matches_count: DEFAULT_ARENA_MATCHES.length,
+            matches: DEFAULT_ARENA_MATCHES,
+            ...metrics
+          });
+          if (method === 'HEAD') {
+            return new Response(null, { status: 200, headers: { ...headers, 'Content-Type': 'application/json' } });
+          }
+          return new Response(resBody, {
+            status: 200,
+            headers: { ...headers, 'Content-Type': 'application/json' }
+          });
+        }
+
+        if (method === 'POST') {
+          const contentLength = request.headers.get('content-length');
+          if (contentLength && parseInt(contentLength, 10) > 262144) {
+            return new Response(JSON.stringify({ error: 'Payload Too Large (max 256KB)', code: 413 }), {
+              status: 413,
+              headers: { ...headers, 'Content-Type': 'application/json' }
+            });
+          }
+
+          let rawText;
+          try {
+            rawText = await request.text();
+          } catch (e) {
+            return new Response(JSON.stringify({ error: 'Failed to read request body', code: 400 }), {
+              status: 400,
+              headers: { ...headers, 'Content-Type': 'application/json' }
+            });
+          }
+
+          let body;
+          try {
+            body = JSON.parse(rawText);
+          } catch (e) {
+            return new Response(JSON.stringify({ error: 'Invalid JSON request body', code: 400 }), {
+              status: 400,
+              headers: { ...headers, 'Content-Type': 'application/json' }
+            });
+          }
+
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return new Response(JSON.stringify({ error: 'Request body must be a JSON object', code: 400 }), {
+              status: 400,
+              headers: { ...headers, 'Content-Type': 'application/json' }
+            });
+          }
+
+          const { matches, num_bins = 5 } = body;
+          if (!Array.isArray(matches) || matches.length === 0) {
+            return new Response(JSON.stringify({ error: 'Missing or empty matches array in request body', code: 400 }), {
+              status: 400,
+              headers: { ...headers, 'Content-Type': 'application/json' }
+            });
+          }
+
+          if (!Number.isInteger(num_bins) || num_bins < 1 || num_bins > 50) {
+            return new Response(JSON.stringify({ error: 'num_bins must be an integer between 1 and 50', code: 400 }), {
+              status: 400,
+              headers: { ...headers, 'Content-Type': 'application/json' }
+            });
+          }
+
+          const fc = [];
+          const oc = [];
+          for (let i = 0; i < matches.length; i++) {
+            const m = matches[i];
+            if (!m || typeof m !== 'object') {
+              return new Response(JSON.stringify({ error: `Match item at index ${i} must be an object`, code: 400 }), {
+                status: 400,
+                headers: { ...headers, 'Content-Type': 'application/json' }
+              });
+            }
+            if (typeof m.p_favorite !== 'number' || isNaN(m.p_favorite) || m.p_favorite < 0 || m.p_favorite > 1) {
+              return new Response(JSON.stringify({ error: `Match at index ${i} has invalid p_favorite (must be float in [0, 1])`, code: 400 }), {
+                status: 400,
+                headers: { ...headers, 'Content-Type': 'application/json' }
+              });
+            }
+            if (m.favorite_won !== 0 && m.favorite_won !== 1) {
+              return new Response(JSON.stringify({ error: `Match at index ${i} has invalid favorite_won (must be 0 or 1)`, code: 400 }), {
+                status: 400,
+                headers: { ...headers, 'Content-Type': 'application/json' }
+              });
+            }
+            fc.push(m.p_favorite);
+            oc.push(m.favorite_won);
+          }
+
+          const metrics = calculateCalibration(fc, oc, num_bins);
+          return new Response(JSON.stringify({
+            ok: true,
+            source: "custom-arena-batch",
+            matches_count: matches.length,
+            ...metrics
+          }), {
+            status: 200,
+            headers: { ...headers, 'Content-Type': 'application/json' }
+          });
+        }
+
+        return new Response(JSON.stringify({ error: 'Method Not Allowed', code: 405 }), {
+          status: 405,
+          headers: { ...headers, 'Content-Type': 'application/json', 'Allow': 'GET, HEAD, POST, OPTIONS' }
+        });
+      }
+
+      // 6. GET /api/market-calibrate
       if (path === '/api/market-calibrate') {
         if (method !== 'GET' && method !== 'HEAD') {
           return new Response(JSON.stringify({ error: 'Method Not Allowed', code: 405 }), {
